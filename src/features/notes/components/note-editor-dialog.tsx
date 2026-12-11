@@ -22,6 +22,7 @@ import { supabase } from '@/lib/supabase/client.ts';
 import { useAuthStore } from '@/features/auth/store/auth.ts';
 import {
   createUploadingFileMarkdown,
+  getDataTransferFiles,
   getMaxFileUploadSizeBytes,
   replaceImagePlaceholder,
   uploadNoteFile,
@@ -519,17 +520,10 @@ export const NoteEditorDialog = forwardRef<NoteEditorDialogRef, NoteEditorDialog
       [applyMarkdownShortcut, applyMarkdownShortcutAsymmetric],
     );
 
-    const uploadEditorFile = useCallback(
-      async (file: File, failureMessage: string) => {
+    const uploadEditorFiles = useCallback(
+      async (files: File[], failureMessage: string) => {
         closeSlashCommands();
         setFileUploadError(null);
-
-        const fileSizeError = validateFileUploadSize(file, getMaxFileUploadSizeBytes());
-
-        if (fileSizeError) {
-          setFileUploadError(fileSizeError);
-          return;
-        }
 
         if (!view) {
           setFileUploadError('The editor is not ready to upload files yet.');
@@ -543,21 +537,48 @@ export const NoteEditorDialog = forwardRef<NoteEditorDialogRef, NoteEditorDialog
           return;
         }
 
-        const selection = view.state.selection.main;
-        const currentContent = view.state.doc.toString();
-        const label = file.name.replace(/\.[^.]+$/, '').trim() || 'File';
-        const placeholder = createUploadingFileMarkdown(label, crypto.randomUUID(), file);
+        const maxFileUploadSizeBytes = getMaxFileUploadSizeBytes();
+        const queuedUploads: { file: File; placeholder: string }[] = [];
+        let sizeError: string | null = null;
+
+        for (const file of files) {
+          const fileSizeError = validateFileUploadSize(file, maxFileUploadSizeBytes);
+
+          if (fileSizeError) {
+            sizeError = fileSizeError;
+            continue;
+          }
+
+          const label = file.name.replace(/\.[^.]+$/, '').trim() || 'File';
+          queuedUploads.push({
+            file,
+            placeholder: createUploadingFileMarkdown(label, crypto.randomUUID(), file),
+          });
+        }
+
+        if (sizeError) {
+          setFileUploadError(sizeError);
+        }
+
+        if (queuedUploads.length === 0) {
+          return;
+        }
+
+        const targetView = view;
+        const selection = targetView.state.selection.main;
+        const currentContent = targetView.state.doc.toString();
+        const insertedMarkdown = queuedUploads.map(({ placeholder }) => placeholder).join('\n');
         const nextContent =
           currentContent.slice(0, selection.from) +
-          placeholder +
+          insertedMarkdown +
           currentContent.slice(selection.to);
-        const nextCursorPosition = selection.from + placeholder.length;
+        const nextCursorPosition = selection.from + insertedMarkdown.length;
 
-        view.dispatch({
+        targetView.dispatch({
           changes: {
             from: selection.from,
             to: selection.to,
-            insert: placeholder,
+            insert: insertedMarkdown,
           },
           selection: {
             anchor: nextCursorPosition,
@@ -565,84 +586,58 @@ export const NoteEditorDialog = forwardRef<NoteEditorDialogRef, NoteEditorDialog
         });
 
         replaceContent(nextContent);
-        setFileUploadCount((count) => count + 1);
+        setFileUploadCount((count) => count + queuedUploads.length);
 
-        try {
-          const activeView = view;
-          const result = await uploadNoteFile({
-            file,
-            supabase,
-            userId,
-          });
-
-          const baseContent =
-            activeView && activeView.dom.isConnected
-              ? activeView.state.doc.toString()
-              : contentRef.current;
+        const settlePlaceholder = (placeholder: string, markdown: string | null) => {
+          const isConnected = targetView.dom.isConnected;
+          const baseContent = isConnected ? targetView.state.doc.toString() : contentRef.current;
           const placeholderIndex = baseContent.indexOf(placeholder);
-
-          if (!activeView || !activeView.dom.isConnected) {
-            const resolvedContent =
-              placeholderIndex !== -1
-                ? replaceImagePlaceholder(baseContent, placeholder, result.markdown)
-                : `${baseContent}\n${result.markdown}`;
-            replaceContent(resolvedContent);
-            return;
-          }
+          let change: EditorTextChange | null = null;
+          let resolvedContent = baseContent;
 
           if (placeholderIndex !== -1) {
-            const change = {
+            const replacement = markdown ?? '';
+            change = {
               from: placeholderIndex,
               to: placeholderIndex + placeholder.length,
-              insert: result.markdown,
+              insert: replacement,
             };
-            const resolvedContent = replaceImagePlaceholder(
-              baseContent,
-              placeholder,
-              result.markdown,
-            );
-            applyEditorTextChange(activeView, resolvedContent, change);
+            resolvedContent = replaceImagePlaceholder(baseContent, placeholder, replacement);
+          } else if (markdown !== null) {
+            change = {
+              from: baseContent.length,
+              to: baseContent.length,
+              insert: `\n${markdown}`,
+            };
+            resolvedContent = `${baseContent}\n${markdown}`;
+          }
+
+          if (!change) {
             return;
           }
 
-          const change = {
-            from: baseContent.length,
-            to: baseContent.length,
-            insert: `\n${result.markdown}`,
-          };
-          const resolvedContent = `${baseContent}\n${result.markdown}`;
-          applyEditorTextChange(activeView, resolvedContent, change);
-        } catch (error) {
-          const activeView = view;
-          const baseContent =
-            activeView && activeView.dom.isConnected
-              ? activeView.state.doc.toString()
-              : contentRef.current;
-          const placeholderIndex = baseContent.indexOf(placeholder);
-
-          if (!activeView || !activeView.dom.isConnected) {
-            const resolvedContent =
-              placeholderIndex !== -1 ? baseContent.replace(placeholder, '') : baseContent;
+          if (isConnected) {
+            applyEditorTextChange(targetView, resolvedContent, change);
+          } else {
             replaceContent(resolvedContent);
-            setFileUploadError(error instanceof Error ? error.message : failureMessage);
-            return;
           }
+        };
 
-          if (placeholderIndex === -1) {
+        for (const { file, placeholder } of queuedUploads) {
+          try {
+            const result = await uploadNoteFile({
+              file,
+              supabase,
+              userId,
+            });
+
+            settlePlaceholder(placeholder, result.markdown);
+          } catch (error) {
+            settlePlaceholder(placeholder, null);
             setFileUploadError(error instanceof Error ? error.message : failureMessage);
-            return;
+          } finally {
+            setFileUploadCount((count) => Math.max(0, count - 1));
           }
-
-          const change = {
-            from: placeholderIndex,
-            to: placeholderIndex + placeholder.length,
-            insert: '',
-          };
-          const resolvedContent = baseContent.replace(placeholder, '');
-          applyEditorTextChange(activeView, resolvedContent, change);
-          setFileUploadError(error instanceof Error ? error.message : failureMessage);
-        } finally {
-          setFileUploadCount((count) => Math.max(0, count - 1));
         }
       },
       [applyEditorTextChange, closeSlashCommands, replaceContent, session?.user?.id, view],
@@ -660,9 +655,9 @@ export const NoteEditorDialog = forwardRef<NoteEditorDialogRef, NoteEditorDialog
         }
 
         event.preventDefault();
-        await uploadEditorFile(file, 'Failed to upload the pasted file.');
+        await uploadEditorFiles([file], 'Failed to upload the pasted file.');
       },
-      [uploadEditorFile],
+      [uploadEditorFiles],
     );
 
     const handleEditorDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
@@ -680,19 +675,17 @@ export const NoteEditorDialog = forwardRef<NoteEditorDialogRef, NoteEditorDialog
 
     const handleEditorDrop = useCallback(
       async (event: React.DragEvent<HTMLDivElement>) => {
-        const fileItem = Array.from(event.dataTransfer?.items ?? []).find(
-          (item) => item.kind === 'file',
-        );
-        const file = fileItem?.getAsFile() ?? Array.from(event.dataTransfer?.files ?? [])[0];
+        // Read the DataTransfer synchronously: its contents are only valid during the drop event.
+        const files = getDataTransferFiles(event.dataTransfer);
 
-        if (!file) {
+        if (files.length === 0) {
           return;
         }
 
         event.preventDefault();
-        await uploadEditorFile(file, 'Failed to upload the dropped file.');
+        await uploadEditorFiles(files, 'Failed to upload the dropped file.');
       },
-      [uploadEditorFile],
+      [uploadEditorFiles],
     );
 
     const handleEditorKeyDown = useCallback(
