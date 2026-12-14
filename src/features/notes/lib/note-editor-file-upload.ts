@@ -252,14 +252,36 @@ export const createUploadingFileMarkdown = (label: string, token: string, file: 
   }
 
   const extension = getFileExtension(file.name);
-  return `[![${extension.toUpperCase() || 'FILE'}](Preparing preview...)](Uploading ${label}...)`;
+  return `[![${extension.toUpperCase() || 'FILE'}](uploading://${token})](Uploading ${label}...)`;
 };
 
 export const replaceImagePlaceholder = (
   content: string,
   placeholder: string,
   nextMarkdown: string,
-) => content.replace(placeholder, nextMarkdown);
+) => content.replace(placeholder, () => nextMarkdown);
+
+type TransferredFileSource = {
+  files?: ArrayLike<File> | null;
+  items?: ArrayLike<Pick<DataTransferItem, 'kind' | 'getAsFile'>> | null;
+};
+
+export const getDataTransferFiles = (transfer: TransferredFileSource | null | undefined) => {
+  const files = Array.from(transfer?.files ?? []);
+
+  if (files.length > 0) {
+    return files;
+  }
+
+  return Array.from(transfer?.items ?? []).flatMap((item) => {
+    if (item.kind !== 'file') {
+      return [];
+    }
+
+    const file = item.getAsFile();
+    return file ? [file] : [];
+  });
+};
 
 export const uploadNoteFile = async ({
   bucket = DEFAULT_BUCKET,
